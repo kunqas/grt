@@ -1,0 +1,65 @@
+#+TITLE: grt — GUI Rust Translator
+
+grt is a minimalist GUI wrapper for [[https://github.com/soimort/translate-shell][translate-shell]], written in [[https://rust-lang.org/][Rust]] using [[https://github.com/emilk/egui][egui]]. The window always hangs on top of the others and is designed to translate words between 2 selected languages. Personally, I recommend calling grt using a keybind, this provides maximum convenience when working with this program
+
+* Features
+
+- *Config-Language*: GNU Guile Scheme
+- *GUI-Toolkit*: ~eframe~ / ~egui~
+- *Translation-Backend*: ~translate-shell~
+- *Platforms*: ~Wayland~ / ~X11~
+
+* Installation
+
+** GNU Guix
+
+#+BEGIN_SRC sh
+su -c "guix shell -m manifest.scm -- make"
+#+END_SRC
+
+or shell
+#+BEGIN_SRC sh
+guix shell -m manifest.scm -- cargo run --release
+#+END_SRC
+
+**  Other distribution
+
+*** Dependencies
+**** For build
+
+- ~rust~ ~pkg-config~ ~gcc-toolchain~
+
+**** For runtime
+
+- for everyone: ~translate-shell~  ~fontconfig~ ~freetype~ ~mesa~ ~make~
+- wayland: ~wayland-protocols~ ~wayland~ ~libxkbcommon~
+- x11: ~libxcb~ ~libxcursor~ ~libxi~ ~libxrandr~ ~libxkbcommon~ ~libx11~
+
+#+begin_src sh
+make
+su -c "make install PREFIX=/usr/local" 
+#+end_src
+
+* Configuration
+
+On first run, grt creates its configuration directory at =~/.config/grt/=. You can edit =~/.config/grt/config.scm= to customize for your needs:
+
+#+begin_src scm
+(config
+  (width 450.0)
+  (height 110.0)
+  (languages "en" "ru")
+  (font-family "monospace")
+  (hint-text "Translate...")
+  (input-font-size 20.0)
+  (result-font-size 22.0)
+  (bg-color "#ffffff")
+  (text-color "#000000")
+  (hint-color "#969696")
+  (result-color "#000000")
+)
+#+end_src
+
+* License
+Distributed under the terms of the [[https://www.gnu.org/licenses/gpl-3.0.html][GNU General Public License v3.0]].
+See [[file:LICENSE][LICENSE]] for full text.

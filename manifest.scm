@@ -1,0 +1,17 @@
+(specifications->manifest
+ '("rust"
+   "pkg-config"
+   "gcc-toolchain"
+   "translate-shell"
+   "fontconfig"
+   "freetype"
+   "libx11"
+   "libxcb"
+   "libxcursor"
+   "libxi"
+   "libxrandr"
+   "wayland"
+   "wayland-protocols"
+   "libxkbcommon"
+   "mesa"
+   "make"))
