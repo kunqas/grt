@@ -2,11 +2,15 @@
 name = "grt"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Minimalist GUI wrapper around translate-shell"
+homepage = "https://codeberg.org/kunqa/grt"
+repository = "https://codeberg.org/kunqa/grt"
 
 [dependencies]
-eframe = "0.27"
-dirs = "5.0"
-font-kit = "0.11"
+eframe = "0.34"
+dirs = "6.0"
+font-kit = "0.14"
 
 [profile.release]
 opt-level = 3
@@ -14,4 +18,3 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
-
