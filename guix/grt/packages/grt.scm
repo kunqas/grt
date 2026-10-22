@@ -36,9 +36,6 @@
   #:use-module (grt packages crates)
   #:export (grt))
 
-;; winit dlopen()s the windowing libraries at run time, so they must be
-;; reachable through LD_LIBRARY_PATH.  The phase below wraps the binary.
-
 (define-public grt
   (package
     (name "grt")
@@ -53,7 +50,7 @@
              (url "https://codeberg.org/kunqa/grt.git")
              (commit (string-append "v" version))))
        (file-name (git-file-name name version))
-       (sha256 (base32 "0000000000000000000000000000000000000000000000000000"))))
+       (sha256 (base32 "047d3azx9j5y9h9lg76qnayn884m0g6lim54f51wndivsmpj11kz"))))
     (build-system cargo-build-system)
     (arguments
      (list #:tests? #f
