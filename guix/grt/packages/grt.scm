@@ -56,6 +56,14 @@
      (list #:tests? #f
            #:phases
            #~(modify-phases %standard-phases
+               (add-before 'check-for-pregenerated-files 'remove-winapi-binaries
+                 (lambda _
+                   (for-each delete-file
+                             (filter (lambda (f)
+                                       (or (string-suffix? ".a" f)
+                                           (string-suffix? ".lib" f)
+					   (string-suffix? ".dll" f)))
+                                     (find-files ".")))))
                (add-after 'install 'wrap-program
                  (lambda* (#:key inputs #:allow-other-keys)
                    (let ((libs (string-join
@@ -65,9 +73,11 @@
                                      '("wayland" "libxkbcommon" "mesa" "libx11"
                                        "libxcb" "libxcursor" "libxi"
                                        "libxrandr"))
-                                ":")))
+                                ":"))
+                         (trans-bin (string-append (assoc-ref inputs "translate-shell") "/bin")))
                      (wrap-program (string-append #$output "/bin/grt")
-                       `("LD_LIBRARY_PATH" ":" prefix (,libs)))))))))
+                       `("LD_LIBRARY_PATH" ":" prefix (,libs))
+                       `("PATH" ":" prefix (,trans-bin)))))))))
     (native-inputs (list pkg-config))
     (inputs
      (append (list translate-shell fontconfig freetype
