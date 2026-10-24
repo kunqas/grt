@@ -30,6 +30,7 @@ const DEFAULT_CFG: &str = r##"(config
   (width 450.0)
   (height 110.0)
   (languages "en" "ru")
+  (scale false)
   (font-family "monospace")
   (hint-text "Translate...")
   (input-font-size 20.0)
@@ -47,6 +48,8 @@ const DEFAULT_CFG: &str = r##"(config
 struct Config {
     width: f32,
     height: f32,
+    /// Whether the window can be resized (`(scale true)`).
+    scale: bool,
     font_input: f32,
     font_result: f32,
     font_family: String,
@@ -66,6 +69,7 @@ impl Default for Config {
         Self {
             width: 450.0,
             height: 110.0,
+            scale: false,
             font_input: 20.0,
             font_result: 22.0,
             font_family: "monospace".into(),
@@ -148,6 +152,12 @@ fn load_config() -> Config {
             "height" => {
                 if let Ok(v) = val.parse() {
                     cfg.height = v;
+                }
+            }
+            // (scale true) / (scale false)
+            "scale" => {
+                if let Ok(v) = val.parse() {
+                    cfg.scale = v;
                 }
             }
             "input-font-size" => {
@@ -307,14 +317,9 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
 
-        // ── Enter / Shift+Enter handling ──
-
+       // ── Enter / Shift+Enter handling ──
         let translate_pressed = ctx.input_mut(|i| {
-            if i.modifiers.shift {
-                false
-            } else {
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-            }
+            !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
         });
 
         if translate_pressed {
@@ -360,7 +365,13 @@ impl eframe::App for App {
             .show(&mut input_ui, |ui| {
                 let edit = egui::TextEdit::multiline(&mut self.input)
                     .font(egui::FontId::proportional(self.cfg.font_input))
-                    .hint_text(egui::RichText::new(&self.cfg.hint).color(self.cfg.hint_color))
+                    // RichText ignores the TextEdit font, so the hint needs
+                    // its own size, otherwise it renders smaller than input.
+                    .hint_text(
+                        egui::RichText::new(&self.cfg.hint)
+                            .size(self.cfg.font_input)
+                            .color(self.cfg.hint_color),
+                    )
                     .frame(egui::Frame::NONE)
                     .desired_width(f32::INFINITY);
 
@@ -373,10 +384,6 @@ impl eframe::App for App {
         if self.input.is_empty() {
             self.result.clear();
         }
-
-        // NOTE: the old post-TextEdit Enter block (with `self.input.push('\n')`)
-        // was removed. Newlines on Shift+Enter are now inserted by the
-        // TextEdit itself at the cursor, and translation is triggered above.
 
         // ── Drag divider ──
         let divider_rect = egui::Rect::from_min_size(
@@ -441,7 +448,8 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([cfg.width, cfg.height])
             .with_decorations(false)
             .with_always_on_top()
-            .with_resizable(false),
+            // Resizable only when `(scale true)` is set in the config.
+            .with_resizable(cfg.scale),
         ..Default::default()
     };
 
