@@ -50,7 +50,7 @@
              (url "https://codeberg.org/kunqa/grt.git")
              (commit (string-append "v" version))))
        (file-name (git-file-name name version))
-       (sha256 (base32 "047d3azx9j5y9h9lg76qnayn884m0g6lim54f51wndivsmpj11kz"))))
+       (sha256 (base32 "1q5jbpzx1zrhghqj217ypdqpl129y3z63bi8phwxa1bnncm6p7b8"))))
     (build-system cargo-build-system)
     (arguments
      (list #:tests? #f
