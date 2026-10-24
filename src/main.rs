@@ -20,10 +20,11 @@ use eframe::egui;
 use font_kit::source::SystemSource;
 use std::{
     fs,
-    process::Command,
+    io::Read,
+    process::{Command, Stdio},
     sync::mpsc::{channel, Receiver, Sender},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 // Written on first launch when ~/.config/grt/configuration.scm is absent
@@ -45,6 +46,8 @@ const DEFAULT_CFG: &str = r##"(config
 
 // Frames of the text spinner shown while a translation is in flight.
 const SPINNER: [&str; 4] = ["-", "\\", "|", "/"];
+
+const TRANS_TIMEOUT: Duration = Duration::from_secs(20);
 
 // ── Configuration ────────────────────────────────────────────────────────────
 
@@ -219,6 +222,68 @@ fn load_config() -> Config {
     cfg
 }
 
+// ── Translation backend ──────────────────────────────────────────────────────
+
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    })
+}
+
+fn run_trans(target: &str, word: &str) -> String {
+    let mut child = match Command::new("trans")
+        .args(["-b", target, word])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return format!("trans: {e}"),
+    };
+
+    let out_reader = drain(child.stdout.take());
+    let err_reader = drain(child.stderr.take());
+
+    // Poll instead of blocking, so a hung network can't freeze us forever.
+    let deadline = Instant::now() + TRANS_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // Readers are left to finish on their own: a stray
+                // grandchild could still hold the pipes open.
+                return format!("trans: timed out after {}s", TRANS_TIMEOUT.as_secs());
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Err(e) => return format!("trans: {e}"),
+        }
+    };
+
+    let out = String::from_utf8_lossy(&out_reader.join().unwrap_or_default())
+        .trim()
+        .to_owned();
+    let err = String::from_utf8_lossy(&err_reader.join().unwrap_or_default())
+        .trim()
+        .to_owned();
+
+    if status.success() && !out.is_empty() {
+        out
+    } else if !err.is_empty() {
+        format!("trans: {err}")
+    } else if !out.is_empty() {
+        out
+    } else {
+        format!("trans: no output ({status})")
+    }
+}
+
 // ── Application ──────────────────────────────────────────────────────────────
 
 /// Main application state, owned by eframe across frames.
@@ -309,13 +374,7 @@ impl App {
             let is_cyrillic = word.chars().any(|c| matches!(c, 'а'..='я' | 'А'..='Я'));
             let target = format!(":{}", if is_cyrillic { &lang_src } else { &lang_dst });
 
-            // Always send something back, even on failure, so the spinner
-            // can never hang forever.
-            let text = match Command::new("trans").args(["-b", &target, &word]).output() {
-                Ok(out) => String::from_utf8_lossy(&out.stdout).trim().to_owned(),
-                Err(e) => format!("trans: {e}"),
-            };
-            let _ = tx.send(text);
+            let _ = tx.send(run_trans(&target, &word));
             ctx.request_repaint();
         });
     }
@@ -390,11 +449,13 @@ impl eframe::App for App {
                 .layout(egui::Layout::top_down(egui::Align::LEFT)),
         );
         input_ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        input_ui.shrink_clip_rect(input_rect);
 
         let mut edit_resp = None;
         egui::ScrollArea::vertical()
             .id_salt("input_scroll")
             .auto_shrink([false, false])
+            .min_scrolled_height(0.0)
             .show(&mut input_ui, |ui| {
                 let edit = egui::TextEdit::multiline(&mut self.input)
                     .font(egui::FontId::proportional(self.cfg.font_input))
@@ -455,11 +516,11 @@ impl eframe::App for App {
                 total.min + egui::vec2(margin, margin + top_h + divider_h),
                 egui::vec2(total.width() - margin * 2.0, bot_h),
             );
-            let mut result_ui = ui.new_child(
-                egui::UiBuilder::new().max_rect(result_rect),
-            );
+            let mut result_ui = ui.new_child(egui::UiBuilder::new().max_rect(result_rect));
+            result_ui.shrink_clip_rect(result_rect);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
+                .min_scrolled_height(0.0)
                 .show(&mut result_ui, |ui| {
                     // While waiting: animated spinner. Afterwards: the result.
                     let text = if loading {

@@ -22,10 +22,12 @@
 (define-module (grt packages grt)
   #:use-module (guix packages)
   #:use-module (guix gexp)
-  #:use-module ((guix licenses) #:prefix license:)
+  #:use-module ((guix licenses)
+                #:prefix license:)
   #:use-module (guix build-system cargo)
   #:use-module (guix git-download)
   #:use-module (gnu packages)
+  #:use-module (gnu packages bash)
   #:use-module (gnu packages dictionaries)
   #:use-module (gnu packages fontutils)
   #:use-module (gnu packages pkg-config)
@@ -39,53 +41,73 @@
 (define-public grt
   (package
     (name "grt")
-    (version "0.1.1")
+    ;; Keep in sync with Cargo.toml.  The git tag is "v" + this version.
+    (version "0.1.2")
     (source
      ;; The channel build fetches from the git remote; `guix build -f
-     ;; guix.scm' overrides this with a local-file.  Update the hash
-     ;; after tagging a release with `guix hash -rx .'
+     ;; guix.scm' overrides this with a local-file.  After tagging a
+     ;; release, compute the hash on a fresh clone with `guix hash -rx'.
      (origin
        (method git-fetch)
        (uri (git-reference
              (url "https://codeberg.org/kunqa/grt.git")
              (commit (string-append "v" version))))
        (file-name (git-file-name name version))
-       (sha256 (base32 "1q5jbpzx1zrhghqj217ypdqpl129y3z63bi8phwxa1bnncm6p7b8"))))
+       (sha256
+        (base32 "1q5jbpzx1zrhghqj217ypdqpl129y3z63bi8phwxa1bnncm6p7b8"))))
     (build-system cargo-build-system)
     (arguments
-     (list #:tests? #f
-           #:phases
-           #~(modify-phases %standard-phases
-               (add-before 'check-for-pregenerated-files 'remove-winapi-binaries
-                 (lambda _
-                   (for-each delete-file
-                             (filter (lambda (f)
-                                       (or (string-suffix? ".a" f)
-                                           (string-suffix? ".lib" f)
-					   (string-suffix? ".dll" f)))
-                                     (find-files ".")))))
-               (add-after 'install 'wrap-program
-                 (lambda* (#:key inputs #:allow-other-keys)
-                   (let ((libs (string-join
-                                (map (lambda (name)
-                                       (string-append
-                                        (assoc-ref inputs name) "/lib"))
-                                     '("wayland" "libxkbcommon" "mesa" "libx11"
-                                       "libxcb" "libxcursor" "libxi"
-                                       "libxrandr"))
-                                ":"))
-                         (trans-bin (string-append (assoc-ref inputs "translate-shell") "/bin")))
-                     (wrap-program (string-append #$output "/bin/grt")
-                       `("LD_LIBRARY_PATH" ":" prefix (,libs))
-                       `("PATH" ":" prefix (,trans-bin)))))))))
+     (list
+      #:tests? #f
+      #:phases
+      #~(modify-phases %standard-phases
+          (add-before 'check-for-pregenerated-files 'remove-winapi-binaries
+            (lambda _
+              (for-each delete-file
+                        (filter (lambda (f)
+                                  (or (string-suffix? ".a" f)
+                                      (string-suffix? ".lib" f)
+                                      (string-suffix? ".dll" f)))
+                                (find-files ".")))))
+          (add-after 'install 'wrap-program
+            (lambda* (#:key inputs #:allow-other-keys)
+              (let ((libs (string-join (map (lambda (name)
+                                              (string-append (assoc-ref inputs
+                                                              name) "/lib"))
+                                            '("wayland" "libxkbcommon"
+                                              "mesa"
+                                              "libx11"
+                                              "libxcb"
+                                              "libxcursor"
+                                              "libxi"
+                                              "libxrandr")) ":"))
+                    (trans-bin (string-append (assoc-ref inputs
+                                                         "translate-shell")
+                                              "/bin")))
+                (wrap-program (string-append #$output "/bin/grt")
+                  `("LD_LIBRARY_PATH" ":" prefix
+                    (,libs))
+                  `("PATH" ":" prefix
+                    (,trans-bin)))))))))
     (native-inputs (list pkg-config))
-    (inputs
-     (append (list translate-shell fontconfig freetype
-                   wayland libxkbcommon mesa
-                   libx11 libxcb libxcursor libxi libxrandr)
-             (lookup-grt-inputs 'grt)))
+    (inputs (append (list bash-minimal
+                          translate-shell
+                          fontconfig
+                          freetype
+                          wayland
+                          libxkbcommon
+                          mesa
+                          libx11
+                          libxcb
+                          libxcursor
+                          libxi
+                          libxrandr)
+                    (lookup-grt-inputs 'grt)))
     (home-page "https://codeberg.org/kunqa/grt")
     (synopsis "Minimalist GUI wrapper over translate-shell")
     (description
-     "grt is a minimalist GUI wrapper for translate-shell, written in Rust using egui. The window always hangs on top of the others and is designed to translate words between 2 selected languages.")
+     "grt is a minimalist graphical front-end for @command{translate-shell},
+written in Rust with egui.  Its window stays on top of other windows and
+translates words between two configured languages.  The translation
+direction is chosen automatically from the alphabet of the input.")
     (license license:gpl3+)))
