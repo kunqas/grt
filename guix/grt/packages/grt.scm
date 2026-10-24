@@ -42,7 +42,7 @@
   (package
     (name "grt")
     ;; Keep in sync with Cargo.toml.  The git tag is "v" + this version.
-    (version "0.1.2")
+    (version "0.1.1")
     (source
      ;; The channel build fetches from the git remote; `guix build -f
      ;; guix.scm' overrides this with a local-file.  After tagging a
@@ -54,7 +54,7 @@
              (commit (string-append "v" version))))
        (file-name (git-file-name name version))
        (sha256
-        (base32 "1q5jbpzx1zrhghqj217ypdqpl129y3z63bi8phwxa1bnncm6p7b8"))))
+        (base32 "05im25p3rsfhpzm97s1misvk0ndyxc5nnbixvqiayqdqdmk1xfwq"))))
     (build-system cargo-build-system)
     (arguments
      (list
