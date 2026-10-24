@@ -36,7 +36,7 @@ The repository is a valid Guix channel (see ~.guix-channel~).  Add it to
        %default-channels)
 #+end_src
 
-Commit everything and push first, then run:
+Then run:
 
 #+begin_src sh
 guix pull
@@ -54,27 +54,9 @@ A Guix package must pin the exact bytes of its source.  Two cases:
 - *Local checkout* (~guix build -f guix.scm~): ~guix.scm~ replaces the
   source with ~local-file~, so no hash is involved and uncommitted changes
   are picked up.  Handy while developing.
-  
+
 - *Channel* (~guix install grt~): the source is a ~git-fetch~ of the
   tagged commit, and ~sha256~ must be correct.
-
-To compute it, commit and tag first:
-
-#+begin_src sh
-git tag v0.1.0
-git push --tags
-guix hash -rx .
-#+end_src
-
-Copy the printed hash into [[file:guix/grt/packages/grt.scm][grt.scm]], replacing the
-placeholder.  If you then change any tracked file, the hash changes and
-must be recomputed — that is the point: the channel always builds exactly
-the code you published.
-
-Note that ~guix hash -rx~ hashes the working tree, so run it on a clean
-checkout at the tagged commit, otherwise the value will not match.
-
-
 
 ** Development environment
 
@@ -107,13 +89,15 @@ su -c "make install PREFIX=/usr/local"
 On first run, grt creates =~/.config/grt/configuration.scm= with the
 defaults below.  Edit it to customize your setup; an invalid or missing
 value silently falls back to its default, so a partially edited file will
-not break the program.
+not break the program (this also means files written by older versions
+keep working when new options are added).
 
 #+begin_src scheme
 (config
   (width 450.0)
   (height 110.0)
   (languages "en" "ru")
+  (scale false)
   (font-family "monospace")
   (hint-text "Translate...")
   (input-font-size 20.0)
@@ -124,8 +108,6 @@ not break the program.
   (result-color "#000000")
 )
 #+end_src
-
-The first entry ~(languages ...)~ is the language used to enter ~1.Language~, the second - to enter ~2.Language~; grt automatically selects a direction based on what you enter.
 
 * Why the crate registry exists
 
@@ -140,12 +122,10 @@ source URL and hash — that is what [[file:guix/grt/packages/crates.scm][crates
 guix import crate -f Cargo.lock grt > /tmp/defs.scm
 #+end_src
 
-
 Upstream Guix does the same thing at a larger scale: its
-~gnu/packages/rust-crates.scm~ holds every crate used by every Rust
-package, which is why a package living inside the Guix tree can just
-write ~cargo-inputs name~.
-
+~gnu/packages/rust-crates.scm~ holds the crates of all Rust packages,
+which is why a package living inside the Guix tree can just write
+~(cargo-inputs 'name)~.
 
 * License
 Distributed under the terms of the [[https://www.gnu.org/licenses/gpl-3.0.html][GNU General Public License v3.0]].
