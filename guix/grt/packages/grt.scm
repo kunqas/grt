@@ -39,7 +39,7 @@
 (define-public grt
   (package
     (name "grt")
-    (version "0.1.0")
+    (version "0.1.1")
     (source
      ;; The channel build fetches from the git remote; `guix build -f
      ;; guix.scm' overrides this with a local-file.  Update the hash
