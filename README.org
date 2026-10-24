@@ -29,10 +29,11 @@ The repository is a valid Guix channel (see ~.guix-channel~).  Add it to
 =~/.config/guix/channels.scm=:
 
 #+begin_src scheme
-(cons (channel
-       (name 'grt)
-       (url "https://codeberg.org/kunqa/grt.git"))
-     %default-channels)
+  (cons (channel
+         (name 'grt)
+         (url "https://codeberg.org/kunqa/grt.git")
+         (branch "main"))
+       %default-channels)
 #+end_src
 
 Commit everything and push first, then run:

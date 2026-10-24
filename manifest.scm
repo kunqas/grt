@@ -24,7 +24,6 @@
 (specifications->manifest
  '(;; Build tools
    "rust"
-   "cargo"
    "pkg-config"
    "gcc-toolchain"
    "make"

@@ -307,6 +307,23 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
 
+        // ── Enter / Shift+Enter handling ──
+
+        let translate_pressed = ctx.input_mut(|i| {
+            if i.modifiers.shift {
+                false
+            } else {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+            }
+        });
+
+        if translate_pressed {
+            let word = self.input.trim().to_owned();
+            if !word.is_empty() {
+                self.translate(ctx.clone(), word);
+            }
+        }
+
         // fill the whole viewport
         ui.painter().rect_filled(ui.max_rect(), 0.0, self.cfg.bg);
 
@@ -330,29 +347,36 @@ impl eframe::App for App {
             egui::vec2(total.width() - margin * 2.0, top_h),
         );
         let mut input_ui = ui.new_child(
-            egui::UiBuilder::new().max_rect(input_rect).layout(egui::Layout::top_down(egui::Align::LEFT)),
+            egui::UiBuilder::new()
+                .max_rect(input_rect)
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
         );
         input_ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
 
-        let edit = egui::TextEdit::singleline(&mut self.input)
-            .font(egui::FontId::proportional(self.cfg.font_input))
-            .hint_text(egui::RichText::new(&self.cfg.hint).color(self.cfg.hint_color))
-            .frame(egui::Frame::NONE)
-            .desired_width(f32::INFINITY);
+        let mut edit_resp = None;
+        egui::ScrollArea::vertical()
+            .id_salt("input_scroll")
+            .auto_shrink([false, false])
+            .show(&mut input_ui, |ui| {
+                let edit = egui::TextEdit::multiline(&mut self.input)
+                    .font(egui::FontId::proportional(self.cfg.font_input))
+                    .hint_text(egui::RichText::new(&self.cfg.hint).color(self.cfg.hint_color))
+                    .frame(egui::Frame::NONE)
+                    .desired_width(f32::INFINITY);
 
-        let resp = input_ui.add(edit);
+                edit_resp = Some(ui.add(edit));
+            });
+
+        let resp = edit_resp.unwrap();
         resp.request_focus();
 
         if self.input.is_empty() {
             self.result.clear();
         }
 
-        if resp.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-            let word = self.input.trim().to_owned();
-            if !word.is_empty() {
-                self.translate(ctx.clone(), word);
-            }
-        }
+        // NOTE: the old post-TextEdit Enter block (with `self.input.push('\n')`)
+        // was removed. Newlines on Shift+Enter are now inserted by the
+        // TextEdit itself at the cursor, and translation is triggered above.
 
         // ── Drag divider ──
         let divider_rect = egui::Rect::from_min_size(
