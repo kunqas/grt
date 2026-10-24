@@ -23,6 +23,7 @@ use std::{
     process::Command,
     sync::mpsc::{channel, Receiver, Sender},
     thread,
+    time::Duration,
 };
 
 // Written on first launch when ~/.config/grt/configuration.scm is absent
@@ -41,6 +42,9 @@ const DEFAULT_CFG: &str = r##"(config
   (result-color "#000000")
 )
 "##;
+
+// Frames of the text spinner shown while a translation is in flight.
+const SPINNER: [&str; 4] = ["-", "\\", "|", "/"];
 
 // ── Configuration ────────────────────────────────────────────────────────────
 
@@ -226,6 +230,10 @@ struct App {
     rx: Receiver<String>,
     /// Fraction of the window height given to the input pane (0..1).
     split: f32,
+    /// Number of translation requests still waiting for an answer.
+    pending: usize,
+    /// True once the window has been centered on the screen.
+    centered: bool,
 }
 
 impl App {
@@ -281,11 +289,17 @@ impl App {
             tx,
             rx,
             split: 0.20,
+            pending: 0,
+            centered: false,
         }
     }
 
     /// Spawn a worker thread that calls `trans -b` and sends the result back.
-    fn translate(&self, ctx: egui::Context, word: String) {
+    fn translate(&mut self, ctx: egui::Context, word: String) {
+        // Show the spinner until the answer arrives.
+        self.pending += 1;
+        self.result.clear();
+
         let tx = self.tx.clone();
         let lang_src = self.cfg.lang_src.clone();
         let lang_dst = self.cfg.lang_dst.clone();
@@ -295,11 +309,14 @@ impl App {
             let is_cyrillic = word.chars().any(|c| matches!(c, 'а'..='я' | 'А'..='Я'));
             let target = format!(":{}", if is_cyrillic { &lang_src } else { &lang_dst });
 
-            if let Ok(out) = Command::new("trans").args(["-b", &target, &word]).output() {
-                let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                let _ = tx.send(text);
-                ctx.request_repaint();
-            }
+            // Always send something back, even on failure, so the spinner
+            // can never hang forever.
+            let text = match Command::new("trans").args(["-b", &target, &word]).output() {
+                Ok(out) => String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+                Err(e) => format!("trans: {e}"),
+            };
+            let _ = tx.send(text);
+            ctx.request_repaint();
         });
     }
 }
@@ -308,16 +325,32 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
+        // Center the window once. The monitor size may be unknown on the
+        // first frames, so retry until egui can compute the position.
+        if !self.centered {
+            if let Some(cmd) = egui::ViewportCommand::center_on_screen(&ctx) {
+                ctx.send_viewport_cmd(cmd);
+                self.centered = true;
+            }
+        }
+
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        if let Ok(text) = self.rx.try_recv() {
-            self.result = text;
-            ctx.request_repaint();
+        // Drain all finished translations; the last one wins.
+        while let Ok(text) = self.rx.try_recv() {
+            self.pending = self.pending.saturating_sub(1);
+            // Drop the answer if the input was cleared in the meantime.
+            if !self.input.trim().is_empty() {
+                self.result = text;
+            }
         }
 
-       // ── Enter / Shift+Enter handling ──
+        // Enter translates, Shift+Enter inserts a newline.
+        // Must run before the TextEdit is drawn: consuming Enter here stops
+        // the TextEdit from inserting '\n'. Shift+Enter is left untouched,
+        // so the TextEdit handles it itself.
         let translate_pressed = ctx.input_mut(|i| {
             !i.modifiers.shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
         });
@@ -415,7 +448,9 @@ impl eframe::App for App {
         });
 
         // ── Result pane (scrollable) ──
-        if !self.result.is_empty() {
+        let loading = self.pending > 0 && !self.input.trim().is_empty();
+
+        if loading || !self.result.is_empty() {
             let result_rect = egui::Rect::from_min_size(
                 total.min + egui::vec2(margin, margin + top_h + divider_h),
                 egui::vec2(total.width() - margin * 2.0, bot_h),
@@ -426,15 +461,27 @@ impl eframe::App for App {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(&mut result_ui, |ui| {
+                    // While waiting: animated spinner. Afterwards: the result.
+                    let text = if loading {
+                        let t = ctx.input(|i| i.time);
+                        SPINNER[(t * 10.0) as usize % SPINNER.len()].to_owned()
+                    } else {
+                        self.result.clone()
+                    };
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(&self.result)
+                            egui::RichText::new(text)
                                 .size(self.cfg.font_result)
                                 .color(self.cfg.result_color),
                         )
                         .wrap(),
                     );
                 });
+
+            // Keep animating while the spinner is visible.
+            if loading {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
         }
     }
 }
