@@ -53,7 +53,7 @@
              (commit (string-append "v" version))))
        (file-name (git-file-name name version))
        (sha256
-        (base32 "0swzrr08h0hlafb2w06kkkf0mg0ryflf4z7xssm32xwdfqbgx8y8"))))
+        (base32 "0my1ippp1anr7wsjx2gk250digypp3ipbq07lgk4wxm8c1s0c2n2"))))
     (build-system cargo-build-system)
     (arguments
      (list
