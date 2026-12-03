@@ -27,7 +27,6 @@
   #:use-module (guix build-system cargo)
   #:use-module (guix git-download)
   #:use-module (gnu packages)
-  #:use-module (gnu packages bash)
   #:use-module (gnu packages dictionaries)
   #:use-module (gnu packages fontutils)
   #:use-module (gnu packages pkg-config)
@@ -42,7 +41,7 @@
   (package
     (name "grt")
     ;; Keep in sync with Cargo.toml.  The git tag is "v" + this version.
-    (version "0.1.2")
+    (version "0.1.3")
     (source
      ;; The channel build fetches from the git remote; `guix build -f
      ;; guix.scm' overrides this with a local-file.  After tagging a
@@ -50,48 +49,40 @@
      (origin
        (method git-fetch)
        (uri (git-reference
-             (url "https://codeberg.org/kunqa/grt.git")
+             (url "https://codeberg.org/kunqa/grt")
              (commit (string-append "v" version))))
        (file-name (git-file-name name version))
        (sha256
-        (base32 "05im25p3rsfhpzm97s1misvk0ndyxc5nnbixvqiayqdqdmk1xfwq"))))
+        (base32 "1bns56rb7h7mx1jzbsxylckgazddwyhfizhfk57jkchsjfjrfsaz"))))
     (build-system cargo-build-system)
     (arguments
      (list
       #:tests? #f
       #:phases
       #~(modify-phases %standard-phases
-          (add-before 'check-for-pregenerated-files 'remove-winapi-binaries
-            (lambda _
-              (for-each delete-file
-                        (filter (lambda (f)
-                                  (or (string-suffix? ".a" f)
-                                      (string-suffix? ".lib" f)
-                                      (string-suffix? ".dll" f)))
-                                (find-files ".")))))
-          (add-after 'install 'wrap-program
+          (add-after 'unpack 'patch-paths
             (lambda* (#:key inputs #:allow-other-keys)
-              (let ((libs (string-join (map (lambda (name)
-                                              (string-append (assoc-ref inputs
-                                                              name) "/lib"))
-                                            '("wayland" "libxkbcommon"
-                                              "mesa"
-                                              "libx11"
-                                              "libxcb"
-                                              "libxcursor"
-                                              "libxi"
-                                              "libxrandr")) ":"))
-                    (trans-bin (string-append (assoc-ref inputs
-                                                         "translate-shell")
-                                              "/bin")))
-                (wrap-program (string-append #$output "/bin/grt")
-                  `("LD_LIBRARY_PATH" ":" prefix
-                    (,libs))
-                  `("PATH" ":" prefix
-                    (,trans-bin)))))))))
+              (substitute* "src/main.rs"
+                (("Command::new\\(\"trans\"\\)")
+                 (string-append "Command::new(\""
+                                (search-input-file inputs "/bin/trans")
+                                "\")")))))
+          (add-before 'build 'configure-linker
+            (lambda* (#:key inputs #:allow-other-keys)
+              (let ((libs (map (lambda (name)
+                                 (string-append "-Clink-arg=-Wl,-rpath="
+                                                (assoc-ref inputs name) "/lib"))
+                               '("wayland"
+                                 "libxkbcommon"
+                                 "mesa"
+                                 "libx11"
+                                 "libxcb"
+                                 "libxcursor"
+                                 "libxi"
+                                 "libxrandr"))))
+                (setenv "RUSTFLAGS" (string-join libs " "))))))))
     (native-inputs (list pkg-config))
-    (inputs (append (list bash-minimal
-                          translate-shell
+    (inputs (append (list translate-shell
                           fontconfig
                           freetype
                           wayland
@@ -106,7 +97,7 @@
     (home-page "https://codeberg.org/kunqa/grt")
     (synopsis "Minimalist GUI wrapper over translate-shell")
     (description
-     "grt is a minimalist graphical front-end for @command{translate-shell},
+     "Grt is a minimalist graphical front-end for @command{translate-shell},
 written in Rust with egui.  Its window stays on top of other windows and
 translates words between two configured languages.  The translation
 direction is chosen automatically from the alphabet of the input.")
