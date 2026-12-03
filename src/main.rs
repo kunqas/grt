@@ -20,7 +20,7 @@ use eframe::egui;
 use font_kit::source::SystemSource;
 use std::{
     fs,
-    io::Read,
+    io::{Read, Write},
     process::{Command, Stdio},
     sync::mpsc::{channel, Receiver, Sender},
     thread,
@@ -37,6 +37,7 @@ const DEFAULT_CFG: &str = r##"(config
   (hint-text "Translate...")
   (input-font-size 20.0)
   (result-font-size 22.0)
+  (timeout 20)
   (bg-color "#ffffff")
   (text-color "#000000")
   (hint-color "#969696")
@@ -46,8 +47,6 @@ const DEFAULT_CFG: &str = r##"(config
 
 // Frames of the text spinner shown while a translation is in flight.
 const SPINNER: [&str; 4] = ["-", "\\", "|", "/"];
-
-const TRANS_TIMEOUT: Duration = Duration::from_secs(20);
 
 // ── Configuration ────────────────────────────────────────────────────────────
 
@@ -65,6 +64,8 @@ struct Config {
     /// Target language code (input when text is Cyrillic).
     lang_dst: String,
     hint: String,
+    /// Translation timeout in seconds.
+    timeout: u64,
     bg: egui::Color32,
     fg: egui::Color32,
     hint_color: egui::Color32,
@@ -83,6 +84,7 @@ impl Default for Config {
             lang_src: "en".into(),
             lang_dst: "ru".into(),
             hint: "Translate...".into(),
+            timeout: 20,
             bg: egui::Color32::WHITE,
             fg: egui::Color32::BLACK,
             hint_color: egui::Color32::GRAY,
@@ -187,6 +189,11 @@ fn load_config() -> Config {
                     cfg.hint = s;
                 }
             }
+            "timeout" => {
+                if let Ok(v) = val.parse() {
+                    cfg.timeout = v;
+                }
+            }
             "languages" => {
                 // (languages "src" "dst")
                 let quoted: Vec<&str> = rest.split('"').collect();
@@ -234,23 +241,30 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> thread::JoinHandle<Vec<u8
     })
 }
 
-fn run_trans(target: &str, word: &str) -> String {
-    let mut child = match Command::new("trans")
-        .args(["-b", target, word])
-        .stdin(Stdio::null())
+fn run_trans_chunk(target: &str, chunk: &str, timeout_secs: u64) -> Result<String, String> {
+    // Pass text via stdin instead of argv to avoid ARG_MAX limits
+    // and prevent texts starting with '-' from being parsed as CLI flags.
+    let mut child = Command::new("trans")
+        .args(["-b", "-no-ansi", target])
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => return format!("trans: {e}"),
-    };
+        .map_err(|e| format!("trans: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let input_bytes = chunk.as_bytes().to_vec();
+        thread::spawn(move || {
+            let _ = stdin.write_all(&input_bytes);
+        });
+    }
 
     let out_reader = drain(child.stdout.take());
     let err_reader = drain(child.stderr.take());
 
     // Poll instead of blocking, so a hung network can't freeze us forever.
-    let deadline = Instant::now() + TRANS_TIMEOUT;
+    let timeout = Duration::from_secs(timeout_secs);
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -259,10 +273,10 @@ fn run_trans(target: &str, word: &str) -> String {
                 let _ = child.wait();
                 // Readers are left to finish on their own: a stray
                 // grandchild could still hold the pipes open.
-                return format!("trans: timed out after {}s", TRANS_TIMEOUT.as_secs());
+                return Err(format!("trans: timed out after {}s", timeout.as_secs()));
             }
             Ok(None) => thread::sleep(Duration::from_millis(50)),
-            Err(e) => return format!("trans: {e}"),
+            Err(e) => return Err(format!("trans: {e}")),
         }
     };
 
@@ -274,14 +288,93 @@ fn run_trans(target: &str, word: &str) -> String {
         .to_owned();
 
     if status.success() && !out.is_empty() {
-        out
+        Ok(out)
     } else if !err.is_empty() {
-        format!("trans: {err}")
+        Err(format!("trans: {err}"))
     } else if !out.is_empty() {
-        out
+        Ok(out)
     } else {
-        format!("trans: no output ({status})")
+        Err(format!("trans: no output ({status})"))
     }
+}
+
+fn run_trans(target: &str, word: &str, timeout_secs: u64) -> String {
+    // Split text into safe ~1500-char chunks at newline or space boundaries
+    // so Google Translate's GET URL limit never triggers HTTP 400.
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+
+    for line in word.split_inclusive('\n') {
+        if current.len() + line.len() > 1500 && !current.is_empty() {
+            chunks.push(std::mem::take(&mut current));
+        }
+        if line.len() > 1500 {
+            for part in line.split_inclusive(' ') {
+                if current.len() + part.len() > 1500 && !current.is_empty() {
+                    chunks.push(std::mem::take(&mut current));
+                }
+                current.push_str(part);
+            }
+        } else {
+            current.push_str(line);
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+
+    let mut translated = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        match run_trans_chunk(target, &chunk, timeout_secs) {
+            Ok(part) => translated.push(part),
+            Err(e) => return e,
+        }
+    }
+
+    translated.join("\n")
+}
+
+// ── Scroll helper ────────────────────────────────────────────────────────────
+
+/// Compute vertical scroll offset delta when LMB is held down:
+/// 1) applies mouse wheel scrolling even while drag-selecting text;
+/// 2) auto-scrolls smoothly when the pointer approaches or crosses the top/bottom
+///    edge margin of the pane during selection.
+fn compute_drag_scroll_delta(ctx: &egui::Context, rect: egui::Rect, active_drag: bool) -> f32 {
+    if !active_drag {
+        return 0.0;
+    }
+
+    ctx.input(|i| {
+        if !i.pointer.primary_down() {
+            return 0.0;
+        }
+
+        let mut delta_y = 0.0;
+
+        // Manual wheel delta while LMB is held down (ScrollArea suppresses wheel during widget drag).
+        let wheel = i.smooth_scroll_delta.y;
+        if wheel != 0.0 {
+            delta_y -= wheel;
+        }
+
+        // Edge auto-scroll with an inner margin so the user doesn't have to hit the exact pixel border.
+        if let Some(pos) = i.pointer.interact_pos() {
+            let edge_margin = 18.0;
+            let top_zone = rect.top() + edge_margin;
+            let bottom_zone = rect.bottom() - edge_margin;
+
+            if pos.y < top_zone {
+                let depth = (top_zone - pos.y).clamp(0.0, 60.0);
+                delta_y -= 4.0 + depth * 0.35;
+            } else if pos.y > bottom_zone {
+                let depth = (pos.y - bottom_zone).clamp(0.0, 60.0);
+                delta_y += 4.0 + depth * 0.35;
+            }
+        }
+
+        delta_y
+    })
 }
 
 // ── Application ──────────────────────────────────────────────────────────────
@@ -299,6 +392,14 @@ struct App {
     pending: usize,
     /// True once the window has been centered on the screen.
     centered: bool,
+    /// True once the input box has received initial focus.
+    focused: bool,
+    /// Current vertical scroll offset for the input pane.
+    input_scroll_y: f32,
+    /// Current vertical scroll offset for the result pane.
+    result_scroll_y: f32,
+    /// Tracks which pane initiated the active mouse drag (0 = none, 1 = input, 2 = result).
+    dragging_pane: u8,
 }
 
 impl App {
@@ -356,6 +457,10 @@ impl App {
             split: 0.20,
             pending: 0,
             centered: false,
+            focused: false,
+            input_scroll_y: 0.0,
+            result_scroll_y: 0.0,
+            dragging_pane: 0,
         }
     }
 
@@ -364,17 +469,34 @@ impl App {
         // Show the spinner until the answer arrives.
         self.pending += 1;
         self.result.clear();
+        self.result_scroll_y = 0.0;
 
         let tx = self.tx.clone();
         let lang_src = self.cfg.lang_src.clone();
         let lang_dst = self.cfg.lang_dst.clone();
+        let timeout = self.cfg.timeout;
 
         thread::spawn(move || {
-            // Cyrillic input -> translate toward the source (Latin) language
-            let is_cyrillic = word.chars().any(|c| matches!(c, 'а'..='я' | 'А'..='Я'));
-            let target = format!(":{}", if is_cyrillic { &lang_src } else { &lang_dst });
+            // Compare Cyrillic vs Latin character counts so mixed texts
+            // translate in the dominant direction instead of triggering on a single char.
+            let mut cyr = 0usize;
+            let mut lat = 0usize;
+            for c in word.chars() {
+                if matches!(c, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё') {
+                    cyr += 1;
+                } else if c.is_ascii_alphabetic() {
+                    lat += 1;
+                }
+            }
+            // Explicit source:target prevents Google auto-detect from returning
+            // untranslated text when technical terms dominate.
+            let target = if cyr > lat {
+                format!("{}:{}", lang_dst, lang_src)
+            } else {
+                format!("{}:{}", lang_src, lang_dst)
+            };
 
-            let _ = tx.send(run_trans(&target, &word));
+            let _ = tx.send(run_trans(&target, &word, timeout));
             ctx.request_repaint();
         });
     }
@@ -438,11 +560,40 @@ impl eframe::App for App {
         let top_h = (inner_h - divider_h) * self.split;
         let bot_h = (inner_h - divider_h) * (1.0 - self.split);
 
-        // ── Input pane ──
         let input_rect = egui::Rect::from_min_size(
             total.min + egui::vec2(margin, margin),
             egui::vec2(total.width() - margin * 2.0, top_h),
         );
+        let result_rect = egui::Rect::from_min_size(
+            total.min + egui::vec2(margin, margin + top_h + divider_h),
+            egui::vec2(total.width() - margin * 2.0, bot_h),
+        );
+
+        // Track which pane started a mouse drag so wheel/edge scrolling stays bound to it.
+        ctx.input(|i| {
+            if i.pointer.primary_pressed() {
+                if let Some(pos) = i.pointer.interact_pos() {
+                    if input_rect.contains(pos) {
+                        self.dragging_pane = 1;
+                    } else if result_rect.contains(pos) {
+                        self.dragging_pane = 2;
+                    } else {
+                        self.dragging_pane = 0;
+                    }
+                }
+            } else if !i.pointer.primary_down() {
+                self.dragging_pane = 0;
+            }
+        });
+
+        // ── Input pane ──
+        let input_scroll_delta =
+            compute_drag_scroll_delta(&ctx, input_rect, self.dragging_pane == 1);
+        if input_scroll_delta != 0.0 {
+            self.input_scroll_y = (self.input_scroll_y + input_scroll_delta).max(0.0);
+            ctx.request_repaint();
+        }
+
         let mut input_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(input_rect)
@@ -452,8 +603,11 @@ impl eframe::App for App {
         input_ui.shrink_clip_rect(input_rect);
 
         let mut edit_resp = None;
-        egui::ScrollArea::vertical()
+        let input_scroll_out = egui::ScrollArea::vertical()
             .id_salt("input_scroll")
+            // Use mouse wheel only so drag-selecting text does not fight ScrollArea dragging.
+            .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL)
+            .vertical_scroll_offset(self.input_scroll_y)
             .auto_shrink([false, false])
             .min_scrolled_height(0.0)
             .show(&mut input_ui, |ui| {
@@ -471,12 +625,19 @@ impl eframe::App for App {
 
                 edit_resp = Some(ui.add(edit));
             });
+        self.input_scroll_y = input_scroll_out.state.offset.y;
 
+        // Focus the input field only once on startup so clicking the result
+        // pane allows independent Ctrl+A selection without focus stealing.
         let resp = edit_resp.unwrap();
-        resp.request_focus();
+        if !self.focused {
+            resp.request_focus();
+            self.focused = true;
+        }
 
         if self.input.is_empty() {
             self.result.clear();
+            self.input_scroll_y = 0.0;
         }
 
         // ── Drag divider ──
@@ -512,32 +673,44 @@ impl eframe::App for App {
         let loading = self.pending > 0 && !self.input.trim().is_empty();
 
         if loading || !self.result.is_empty() {
-            let result_rect = egui::Rect::from_min_size(
-                total.min + egui::vec2(margin, margin + top_h + divider_h),
-                egui::vec2(total.width() - margin * 2.0, bot_h),
-            );
+            let result_scroll_delta =
+                compute_drag_scroll_delta(&ctx, result_rect, self.dragging_pane == 2);
+            if result_scroll_delta != 0.0 {
+                self.result_scroll_y = (self.result_scroll_y + result_scroll_delta).max(0.0);
+                ctx.request_repaint();
+            }
+
             let mut result_ui = ui.new_child(egui::UiBuilder::new().max_rect(result_rect));
             result_ui.shrink_clip_rect(result_rect);
-            egui::ScrollArea::vertical()
+            let result_scroll_out = egui::ScrollArea::vertical()
+                .id_salt("result_scroll")
+                .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL)
+                .vertical_scroll_offset(self.result_scroll_y)
                 .auto_shrink([false, false])
                 .min_scrolled_height(0.0)
                 .show(&mut result_ui, |ui| {
-                    // While waiting: animated spinner. Afterwards: the result.
-                    let text = if loading {
+                    // While waiting: animated spinner. Afterwards: read-only TextEdit
+                    // so Ctrl+A and mouse drag-selection work independently in this pane.
+                    if loading {
                         let t = ctx.input(|i| i.time);
-                        SPINNER[(t * 10.0) as usize % SPINNER.len()].to_owned()
-                    } else {
-                        self.result.clone()
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(text)
+                        let spin = SPINNER[(t * 10.0) as usize % SPINNER.len()];
+                        ui.add(egui::Label::new(
+                            egui::RichText::new(spin)
                                 .size(self.cfg.font_result)
                                 .color(self.cfg.result_color),
-                        )
-                        .wrap(),
-                    );
+                        ));
+                    } else {
+                        let mut readonly_text = self.result.as_str();
+                        ui.add(
+                            egui::TextEdit::multiline(&mut readonly_text)
+                                .font(egui::FontId::proportional(self.cfg.font_result))
+                                .text_color(self.cfg.result_color)
+                                .frame(egui::Frame::NONE)
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
                 });
+            self.result_scroll_y = result_scroll_out.state.offset.y;
 
             // Keep animating while the spinner is visible.
             if loading {
