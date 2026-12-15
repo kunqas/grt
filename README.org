@@ -109,6 +109,22 @@ keep working when new options are added).
 )
 #+end_src
 
+* Command-line usage
+
+Command-line options override the corresponding config values; anything
+not given falls back to the config file, then to the built-in defaults.
+
+#+begin_src sh
+grt --help                 # show all options
+grt --width 600 --dst ru   # GUI with overrides
+grt -t "hello world"       # one-shot: translate and print, no GUI
+echo "hello" | grt -t      # read from stdin, print to stdout
+#+end_src
+
+One-shot mode (~-t~) picks the translation direction automatically
+(Latin text goes to Russian, Cyrillic to English) unless ~--src~ and
+~--dst~ force it. 
+
 * Why the crate registry exists
 
 Guix builds in a sandbox without network access, and ~cargo-build-system~

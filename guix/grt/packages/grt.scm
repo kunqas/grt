@@ -32,6 +32,7 @@
   #:use-module (gnu packages pkg-config)
   #:use-module (gnu packages freedesktop)
   #:use-module (gnu packages gl)
+  #:use-module (gnu packages vulkan)
   #:use-module (gnu packages xdisorg)
   #:use-module (gnu packages xorg)
   #:use-module (grt packages crates)
@@ -75,6 +76,7 @@
                                '("wayland"
                                  "libxkbcommon"
                                  "mesa"
+                                 "vulkan-loader"
                                  "libx11"
                                  "libxcb"
                                  "libxcursor"
@@ -82,18 +84,19 @@
                                  "libxrandr"))))
                 (setenv "RUSTFLAGS" (string-join libs " "))))))))
     (native-inputs (list pkg-config))
-    (inputs (append (list translate-shell
-                          fontconfig
-                          freetype
-                          wayland
-                          libxkbcommon
-                          mesa
-                          libx11
-                          libxcb
-                          libxcursor
-                          libxi
-                          libxrandr)
-                    (lookup-grt-inputs 'grt)))
+    (inputs (cons* fontconfig
+                   freetype
+                   libx11
+                   libxcb
+                   libxcursor
+                   libxi
+                   libxkbcommon
+                   libxrandr
+                   mesa
+                   translate-shell
+                   vulkan-loader
+                   wayland
+                   (lookup-grt-inputs 'grt)))
     (home-page "https://codeberg.org/kunqa/grt")
     (synopsis "Minimalist GUI wrapper over translate-shell")
     (description

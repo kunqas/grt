@@ -20,7 +20,8 @@ use eframe::egui;
 use font_kit::source::SystemSource;
 use std::{
     fs,
-    io::{Read, Write},
+    io::{IsTerminal, Read, Write},
+    path::Path,
     process::{Command, Stdio},
     sync::mpsc::{channel, Receiver, Sender},
     thread,
@@ -117,19 +118,27 @@ fn parse_quoted_str(line: &str) -> Option<String> {
     Some(line[start..end].to_owned())
 }
 
-/// Load config from `~/.config/grt/configuration.scm`, creating it if absent.
+/// Load config from a Scheme file, creating the default file if absent.
 /// Individual field parse errors are silently skipped; the default holds.
-fn load_config() -> Config {
-    let path = dirs::config_dir()
+fn load_config(path: Option<&Path>) -> Config {
+    let default_path = dirs::config_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join("grt/configuration.scm");
 
-    if !path.exists() {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+    // A user-supplied path (-c) is used as-is; only the default location
+    // gets auto-created when missing.
+    let path = match path {
+        Some(p) => p.to_path_buf(),
+        None => {
+            if !default_path.exists() {
+                if let Some(parent) = default_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::write(&default_path, DEFAULT_CFG);
+            }
+            default_path
         }
-        let _ = fs::write(&path, DEFAULT_CFG);
-    }
+    };
 
     let source = match fs::read_to_string(&path) {
         Ok(s) => s,
@@ -298,7 +307,7 @@ fn run_trans_chunk(target: &str, chunk: &str, timeout_secs: u64) -> Result<Strin
     }
 }
 
-fn run_trans(target: &str, word: &str, timeout_secs: u64) -> String {
+fn run_trans(target: &str, word: &str, timeout_secs: u64) -> Result<String, String> {
     // Split text into safe ~1500-char chunks at newline or space boundaries
     // so Google Translate's GET URL limit never triggers HTTP 400.
     let mut chunks = Vec::new();
@@ -327,11 +336,33 @@ fn run_trans(target: &str, word: &str, timeout_secs: u64) -> String {
     for chunk in chunks {
         match run_trans_chunk(target, &chunk, timeout_secs) {
             Ok(part) => translated.push(part),
-            Err(e) => return e,
+            Err(e) => return Err(e),
         }
     }
 
-    translated.join("\n")
+    Ok(translated.join("\n"))
+}
+
+/// Pick the translation direction by comparing Cyrillic vs Latin character
+/// counts so mixed texts translate in the dominant direction instead of
+/// triggering on a single char.
+fn translate_target(text: &str, lang_src: &str, lang_dst: &str) -> String {
+    let mut cyr = 0usize;
+    let mut lat = 0usize;
+    for c in text.chars() {
+        if matches!(c, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё') {
+            cyr += 1;
+        } else if c.is_ascii_alphabetic() {
+            lat += 1;
+        }
+    }
+    // Explicit source:target prevents Google auto-detect from returning
+    // untranslated text when technical terms dominate.
+    if cyr > lat {
+        format!("{}:{}", lang_dst, lang_src)
+    } else {
+        format!("{}:{}", lang_src, lang_dst)
+    }
 }
 
 // ── Scroll helper ────────────────────────────────────────────────────────────
@@ -477,26 +508,13 @@ impl App {
         let timeout = self.cfg.timeout;
 
         thread::spawn(move || {
-            // Compare Cyrillic vs Latin character counts so mixed texts
-            // translate in the dominant direction instead of triggering on a single char.
-            let mut cyr = 0usize;
-            let mut lat = 0usize;
-            for c in word.chars() {
-                if matches!(c, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё') {
-                    cyr += 1;
-                } else if c.is_ascii_alphabetic() {
-                    lat += 1;
-                }
-            }
-            // Explicit source:target prevents Google auto-detect from returning
-            // untranslated text when technical terms dominate.
-            let target = if cyr > lat {
-                format!("{}:{}", lang_dst, lang_src)
-            } else {
-                format!("{}:{}", lang_src, lang_dst)
+            let target = translate_target(&word, &lang_src, &lang_dst);
+            // Errors are shown as the result text in the GUI, same as before.
+            let msg = match run_trans(&target, &word, timeout) {
+                Ok(t) => t,
+                Err(e) => e,
             };
-
-            let _ = tx.send(run_trans(&target, &word, timeout));
+            let _ = tx.send(msg);
             ctx.request_repaint();
         });
     }
@@ -625,7 +643,7 @@ impl eframe::App for App {
 
                 edit_resp = Some(ui.add(edit));
             });
-        self.input_scroll_y = input_scroll_out.state.offset.y;
+        self.input_scroll_y = input_scroll_out.state.offset().y;
 
         // Focus the input field only once on startup so clicking the result
         // pane allows independent Ctrl+A selection without focus stealing.
@@ -645,7 +663,7 @@ impl eframe::App for App {
             total.min + egui::vec2(0.0, margin + top_h),
             egui::vec2(total.width(), divider_h),
         );
-        let div_id = ui.id().with("divider");
+        let div_id = ui.scope_id().with("divider");
         let div_resp = ui.interact(divider_rect, div_id, egui::Sense::drag());
 
         // Subtle line; brighten on hover/drag.
@@ -710,7 +728,7 @@ impl eframe::App for App {
                         );
                     }
                 });
-            self.result_scroll_y = result_scroll_out.state.offset.y;
+            self.result_scroll_y = result_scroll_out.state.offset().y;
 
             // Keep animating while the spinner is visible.
             if loading {
@@ -720,16 +738,281 @@ impl eframe::App for App {
     }
 }
 
+// ── Command-line interface ────────────────────────────────────────────────────
+
+const HELP: &str = "\
+grt — minimalist GUI wrapper around translate-shell
+
+Usage:
+  grt [OPTIONS]                 open the GUI window
+  grt -t TEXT                   translate TEXT, print to stdout, no GUI
+  echo TEXT | grt -t            read the text from stdin
+
+Options:
+  -h, --help                    show this help and exit
+  -V, --version                 show version and exit
+  -c, --config PATH             use PATH as the config file
+  -s, --src LANG                source language code
+  -d, --dst LANG                target language code
+      --timeout SECS            translation timeout in seconds
+      --width PX                initial window width
+      --height PX               initial window height
+      --resizable               allow the window to be resized
+      --font FAMILY             font family name
+      --input-font-size PX      input field font size
+      --result-font-size PX     result field font size
+      --bg-color #RRGGBB        window background color
+      --text-color #RRGGBB      input text color
+      --hint-color #RRGGBB      hint text color
+      --result-color #RRGGBB    result text color
+      --hint TEXT               hint shown in the empty input field
+  -t, --text [TEXT]             one-shot translation; without TEXT read stdin
+
+Options given on the command line override the config file, which in turn
+overrides the built-in defaults.  One-shot mode picks the translation
+direction automatically (Cyrillic <-> Latin) unless both --src and --dst
+are given.  Exit status is 0 on success and non-zero on failure.";
+
+/// Parsed command-line options; `None` means "not given, fall back to config".
+#[derive(Default)]
+struct Cli {
+    config: Option<String>,
+    src: Option<String>,
+    dst: Option<String>,
+    timeout: Option<u64>,
+    width: Option<f32>,
+    height: Option<f32>,
+    resizable: bool,
+    font: Option<String>,
+    font_input: Option<f32>,
+    font_result: Option<f32>,
+    bg: Option<egui::Color32>,
+    fg: Option<egui::Color32>,
+    hint_color: Option<egui::Color32>,
+    result_color: Option<egui::Color32>,
+    hint: Option<String>,
+    /// `Some(text)` when -t/--text was given; `Some("")` means read stdin.
+    text: Option<String>,
+}
+
+/// Advance `i` past the current flag and return its value argument.
+fn take_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("grt: missing value for {flag}"))
+}
+
+/// Hand-rolled parser (no CLI crate).  --help/--version exit immediately,
+/// before any config or network access.  Unknown flags are errors with a
+/// hint to --help.
+fn parse_args() -> Result<Cli, String> {
+    let mut cli = Cli::default();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+
+    while i < args.len() {
+        let flag = args[i].clone();
+        match flag.as_str() {
+            "-h" | "--help" => {
+                println!("{HELP}");
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("grt {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "-c" | "--config" => cli.config = Some(take_value(&args, &mut i, &flag)?),
+            "-s" | "--src" => cli.src = Some(take_value(&args, &mut i, &flag)?),
+            "-d" | "--dst" => cli.dst = Some(take_value(&args, &mut i, &flag)?),
+            "--timeout" => {
+                let v = take_value(&args, &mut i, &flag)?;
+                cli.timeout = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| format!("grt: invalid number for {flag}: {v}"))?,
+                );
+            }
+            "--width" => {
+                let v = take_value(&args, &mut i, &flag)?;
+                cli.width = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("grt: invalid number for {flag}: {v}"))?,
+                );
+            }
+            "--height" => {
+                let v = take_value(&args, &mut i, &flag)?;
+                cli.height = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("grt: invalid number for {flag}: {v}"))?,
+                );
+            }
+            "--resizable" => cli.resizable = true,
+            "--font" => cli.font = Some(take_value(&args, &mut i, &flag)?),
+            "--input-font-size" => {
+                let v = take_value(&args, &mut i, &flag)?;
+                cli.font_input = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("grt: invalid number for {flag}: {v}"))?,
+                );
+            }
+            "--result-font-size" => {
+                let v = take_value(&args, &mut i, &flag)?;
+                cli.font_result = Some(
+                    v.parse::<f32>()
+                        .map_err(|_| format!("grt: invalid number for {flag}: {v}"))?,
+                );
+            }
+            "--bg-color" | "--text-color" | "--hint-color" | "--result-color" => {
+                let v = take_value(&args, &mut i, &flag)?;
+                let color = parse_hex_color(&v).ok_or_else(|| {
+                    format!("grt: invalid color for {flag}: {v} (expected #rrggbb)")
+                })?;
+                match flag.as_str() {
+                    "--bg-color" => cli.bg = Some(color),
+                    "--text-color" => cli.fg = Some(color),
+                    "--hint-color" => cli.hint_color = Some(color),
+                    _ => cli.result_color = Some(color),
+                }
+            }
+            "--hint" => cli.hint = Some(take_value(&args, &mut i, &flag)?),
+            "-t" | "--text" => {
+                // Optional value: translate the next argument when it does
+                // not look like a flag, otherwise read piped stdin.
+                cli.text = Some(if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                    i += 1;
+                    args[i].clone()
+                } else {
+                    String::new()
+                });
+            }
+            other => return Err(format!("grt: unknown option {other} (try --help)")),
+        }
+        i += 1;
+    }
+
+    Ok(cli)
+}
+
+/// Apply CLI overrides on top of the loaded config: CLI > config > defaults.
+fn apply_overrides(cfg: &mut Config, cli: &Cli) {
+    if let Some(v) = &cli.src {
+        cfg.lang_src = v.clone();
+    }
+    if let Some(v) = &cli.dst {
+        cfg.lang_dst = v.clone();
+    }
+    if let Some(v) = cli.timeout {
+        cfg.timeout = v;
+    }
+    if let Some(v) = cli.width {
+        cfg.width = v;
+    }
+    if let Some(v) = cli.height {
+        cfg.height = v;
+    }
+    if cli.resizable {
+        cfg.scale = true;
+    }
+    if let Some(v) = &cli.font {
+        cfg.font_family = v.clone();
+    }
+    if let Some(v) = cli.font_input {
+        cfg.font_input = v;
+    }
+    if let Some(v) = cli.font_result {
+        cfg.font_result = v;
+    }
+    if let Some(v) = cli.bg {
+        cfg.bg = v;
+    }
+    if let Some(v) = cli.fg {
+        cfg.fg = v;
+    }
+    if let Some(v) = cli.hint_color {
+        cfg.hint_color = v;
+    }
+    if let Some(v) = cli.result_color {
+        cfg.result_color = v;
+    }
+    if let Some(v) = &cli.hint {
+        cfg.hint = v.clone();
+    }
+}
+
+/// Read all of stdin for one-shot mode; a terminal stdin is an error.
+fn read_stdin_text() -> String {
+    if std::io::stdin().is_terminal() {
+        eprintln!("grt: no text given (pass it after -t or pipe it via stdin)");
+        std::process::exit(2);
+    }
+    let mut buf = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+        eprintln!("grt: failed to read stdin: {e}");
+        std::process::exit(2);
+    }
+    buf
+}
+
+/// One-shot mode (-t): translate and print to stdout, no GUI.
+/// Returns the process exit status.
+fn run_one_shot(text: &str, cfg: &Config, cli: &Cli) -> i32 {
+    let text = text.trim();
+    if text.is_empty() {
+        eprintln!("grt: no input text");
+        return 1;
+    }
+    // An explicit --src/--dst pair forces the direction; otherwise the
+    // Cyrillic-vs-Latin heuristic picks it.
+    let target = match (&cli.src, &cli.dst) {
+        (Some(s), Some(d)) => format!("{s}:{d}"),
+        _ => translate_target(text, &cfg.lang_src, &cfg.lang_dst),
+    };
+    match run_trans(&target, text, cfg.timeout) {
+        Ok(out) => {
+            println!("{out}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 fn main() -> eframe::Result<()> {
-    let cfg = load_config();
+    let mut cli = match parse_args() {
+        Ok(cli) => cli,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+
+    // One-shot mode: -t/--text with a value translates it directly, bare -t
+    // reads piped stdin.  Runs before any GUI code and never opens a window.
+    // Take `text` out first so the rest of `cli` stays usable.
+    let text_arg = cli.text.take();
+    if text_arg.is_some() {
+        let text = match text_arg {
+            Some(t) if !t.is_empty() => t,
+            _ => read_stdin_text(),
+        };
+        let mut cfg = load_config(cli.config.as_deref().map(Path::new));
+        apply_overrides(&mut cfg, &cli);
+        std::process::exit(run_one_shot(&text, &cfg, &cli));
+    }
+
+    let mut cfg = load_config(cli.config.as_deref().map(Path::new));
+    apply_overrides(&mut cfg, &cli);
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([cfg.width, cfg.height])
             .with_decorations(false)
             .with_always_on_top()
-            // Resizable only when `(scale true)` is set in the config.
+            // Resizable when `(scale true)` is set in the config or
+            // `--resizable` was passed.
             .with_resizable(cfg.scale),
         ..Default::default()
     };

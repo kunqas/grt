@@ -35,6 +35,7 @@
    "fontconfig"
    "freetype"
    "mesa"
+   "vulkan-loader"
 
    ;; Wayland
    "wayland"
